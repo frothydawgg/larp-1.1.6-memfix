@@ -897,6 +897,9 @@ impl State {
 struct Built {
     /// It holds a list.
     made: bool,
+    /// How many list resets ago it was last built ([`IDLE_RESETS`]): a
+    /// persistent table's copy that no list since has needed is freed.
+    idle: u8,
     /// Where it stands: the part of the title's list, the host list
     /// ([`HostList::id`]), the state's serial in the order of lists
     /// ([`State::live`]), the view heap (`heap_key`), the persistent
@@ -951,6 +954,12 @@ struct Built {
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
 }
+
+/// The list resets a state's copy of a persistent table's list may go unbuilt
+/// before the reset frees it ([`Built::idle`]). Every copy in use is built
+/// again after each reset, so a copy kept past this is one no list needs
+/// now; one needed again is built from nothing, as at its first use.
+const IDLE_RESETS: u8 = 16;
 
 /// The counts a list's entries were walked under ([`Built`]):
 /// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
@@ -2115,9 +2124,19 @@ impl State {
         live.end();
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with their vectors' room: a list reset forgets them.)
+        // (Kept with their vectors' room: a list reset forgets them. A
+        // persistent table's copy that has gone unbuilt for `IDLE_RESETS`
+        // resets is freed, or the state keeps one for every table it has
+        // ever bound.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        persistent.iter_mut().for_each(|b| b.made = false);
+        for b in persistent.iter_mut() {
+            b.made = false;
+            if b.idle < IDLE_RESETS {
+                b.idle += 1;
+            } else if b.words.capacity() != 0 {
+                **b = Built::default();
+            }
+        }
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
@@ -5331,6 +5350,7 @@ impl State {
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            built.idle = 0;
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
