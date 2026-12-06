@@ -1,0 +1,94 @@
+# Fork-only: builds larp.exe for an A/B of the persistent-table-copy fix.
+#
+# Each run builds the same two refs with the same runner image and the
+# toolchain pinned in rust-toolchain.toml, so the only difference between
+# "baseline" and "patched" is the source. Compare these two, not a patched
+# build against the official release exe.
+#
+# Only larp.exe is built for use. Keep the existing `Larp\bin\shader-replace`
+# folder of the installed release and swap in just larp.exe: the replacement
+# shaders are compiled by whatever dxc the runner has, which is not worth
+# putting into the comparison.
+name: fork-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: Ref to build as the baseline (default is the v1.1.6 commit; the fork has no tags)
+        default: c048b3a54c9539a79e781dd6c46a09a08603256f
+      patched_ref:
+        description: Ref to build as the patched build
+        default: hotfix/v1.1.6-idlefree
+  push:
+    branches: [fork/ci]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.variant }} / ${{ matrix.profile }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, patched]
+        # diag: what the earlier measurements used (diagnostics feature).
+        # release: what ships.
+        profile: [diag, release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.variant == 'baseline' && (inputs.baseline_ref || 'c048b3a54c9539a79e781dd6c46a09a08603256f') || (inputs.patched_ref || 'hotfix/v1.1.6-idlefree') }}
+
+      - name: Toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustc --version --verbose
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.profile }}
+
+      # apps/larp/build.rs compiles the replacement shaders with dxc (the
+      # DXC variable, else the newest Windows Kit, else PATH) and fails the
+      # build if none is found. Print what is there so a failure is legible.
+      - name: Show dxc candidates
+        shell: bash
+        run: |
+          ls "/c/Program Files (x86)/Windows Kits/10/bin" 2>/dev/null || true
+          ls /c/Program\ Files\ \(x86\)/Windows\ Kits/10/bin/*/x64/dxc.exe 2>/dev/null || echo "no dxc.exe under Windows Kits"
+          which dxc || true
+
+      - name: Build
+        shell: bash
+        run: |
+          if [ "${{ matrix.profile }}" = diag ]; then
+            cargo build --profile diag -p larp --features diagnostics --locked
+          else
+            cargo build --release -p larp --locked
+          fi
+
+      - name: Collect
+        shell: bash
+        run: |
+          out="dist/larp-${{ matrix.variant }}-${{ matrix.profile }}"
+          dir=release
+          if [ "${{ matrix.profile }}" = diag ]; then dir=diag; fi
+          mkdir -p "$out"
+          cp "target/$dir/larp.exe" "$out/"
+          cp "target/$dir/larp.pdb" "$out/" 2>/dev/null || true
+          git rev-parse HEAD > "$out/COMMIT.txt"
+          rustc --version > "$out/RUSTC.txt"
+          (cd "$out" && sha256sum larp.exe | tee larp.exe.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-${{ matrix.variant }}-${{ matrix.profile }}
+          path: dist/larp-${{ matrix.variant }}-${{ matrix.profile }}
+          retention-days: 30
+          if-no-files-found: error
